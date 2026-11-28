@@ -4,6 +4,9 @@ import HistorialView from './components/HistorialView';
 import AIKeySettings from './components/AIKeySettings';
 import { transcribeAudio, analyzeTranscript } from './lib/api';
 
+const CHUNK_MS = 2 * 60 * 1000; // duración de cada trozo de audio
+const AUDIO_BPS = 48000;
+
 function FloatingWindow() {
   const [time, setTime] = useState(0);
   const [status, setStatus] = useState('recording'); // 'recording', 'paused'
@@ -51,6 +54,7 @@ function MainApp() {
   const [mode, setMode] = useState('grabar'); // 'grabar' | 'apuntes' | 'historial'
   const mediaRecorder = useRef(null);
   const chunks = useRef([]);
+  const audio = useRef(null); // estado del grabador de audio por trozos
 
   const [activeRecording, setActiveRecording] = useState(null); // Para mostrar en el modo apuntes
 
@@ -76,28 +80,88 @@ function MainApp() {
       video: { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: selectedSource.id } }
     });
     
+    // El id nace al iniciar y lo comparten el video, los trozos de audio y los metadatos.
+    const recordingId = `minuta-${Date.now()}`;
+    audio.current = { recordingId, stream: null, recorder: null, index: 0, timer: null, remaining: CHUNK_MS, startedAt: 0, saves: [], failed: false, saved: 0 };
+
     mediaRecorder.current = new MediaRecorder(stream, { mimeType: 'video/webm' });
     mediaRecorder.current.ondataavailable = (e) => e.data.size > 0 && chunks.current.push(e.data);
     mediaRecorder.current.onstop = async () => {
       const blob = new Blob(chunks.current, { type: 'video/webm' });
       chunks.current = [];
       const buffer = await blob.arrayBuffer();
-      const metadata = { title: selectedSource.name, windowName: selectedSource.name, consentedAt: new Date().toISOString() };
-      const recording = await window.electronAPI.saveRecording({ arrayBuffer: buffer, metadata });
+      // Espera a que se guarde el último trozo de audio antes de registrar la grabación.
+      const a = audio.current;
+      await Promise.all(a.saves);
+      const metadata = {
+        title: selectedSource.name, windowName: selectedSource.name, consentedAt: new Date().toISOString(),
+        audioChunkCount: a.saved, audioIncomplete: a.failed,
+      };
+      const recording = await window.electronAPI.saveRecording({ recordingId, arrayBuffer: buffer, metadata });
       setRecordings(prev => [recording, ...prev]);
       window.electronAPI.stopFloating();
       updateStatus('idle');
       stream.getTracks().forEach(t => t.stop());
     };
-    
+
     mediaRecorder.current.start();
+    // Audio aparte: solo las pistas de audio de este mismo stream (no el micrófono).
+    // Si la fuente no trae audio no hay trozos y la transcripción usa el video, como antes.
+    if (stream.getAudioTracks().length > 0) {
+      audio.current.stream = new MediaStream(stream.getAudioTracks());
+      startAudioChunk();
+    }
     updateStatus('recording');
     window.electronAPI.startFloating();
+  };
+
+  // Cada trozo es un MediaRecorder nuevo: al detenerlo da un .webm completo con su propio encabezado.
+  const startAudioChunk = () => {
+    const a = audio.current;
+    const index = ++a.index;
+    const parts = [];
+    const recorder = new MediaRecorder(a.stream, { mimeType: 'audio/webm', audioBitsPerSecond: AUDIO_BPS });
+    recorder.ondataavailable = (e) => e.data.size > 0 && parts.push(e.data);
+    a.saves.push(new Promise((resolve) => {
+      recorder.onstop = async () => {
+        try {
+          if (parts.length === 0) return;
+          const arrayBuffer = await new Blob(parts, { type: 'audio/webm' }).arrayBuffer();
+          await window.electronAPI.saveAudioChunk({ recordingId: a.recordingId, index, arrayBuffer });
+          a.saved++;
+        } catch (err) {
+          console.error(`No se pudo guardar la parte ${index}:`, err);
+          a.failed = true;
+        } finally {
+          resolve();
+        }
+      };
+    }));
+    recorder.start();
+    a.recorder = recorder;
+    a.remaining = CHUNK_MS;
+    armAudioTimer();
+  };
+
+  const armAudioTimer = () => {
+    const a = audio.current;
+    a.startedAt = Date.now();
+    a.timer = setTimeout(() => {
+      const old = a.recorder;
+      startAudioChunk(); // el nuevo trozo arranca antes de cerrar el anterior: sin hueco
+      old.stop();
+    }, a.remaining);
   };
 
   const pauseRecording = () => {
     if (mediaRecorder.current && mediaRecorder.current.state === 'recording') {
       mediaRecorder.current.pause();
+      const a = audio.current;
+      if (a?.recorder?.state === 'recording') {
+        a.recorder.pause();
+        clearTimeout(a.timer);
+        a.remaining = Math.max(0, a.remaining - (Date.now() - a.startedAt));
+      }
       updateStatus('paused');
     }
   };
@@ -105,12 +169,22 @@ function MainApp() {
   const resumeRecording = () => {
     if (mediaRecorder.current && mediaRecorder.current.state === 'paused') {
       mediaRecorder.current.resume();
+      const a = audio.current;
+      if (a?.recorder?.state === 'paused') {
+        a.recorder.resume();
+        armAudioTimer();
+      }
       updateStatus('recording');
     }
   };
 
   const stopRecording = () => {
     if (mediaRecorder.current && (mediaRecorder.current.state === 'recording' || mediaRecorder.current.state === 'paused')) {
+      const a = audio.current;
+      if (a?.recorder && a.recorder.state !== 'inactive') {
+        clearTimeout(a.timer);
+        a.recorder.stop();
+      }
       mediaRecorder.current.stop();
     }
   };

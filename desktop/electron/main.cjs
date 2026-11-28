@@ -80,9 +80,34 @@ ipcMain.handle('get-sources', async () => {
     }));
 });
 
-ipcMain.handle('save-recording', async (event, { arrayBuffer, metadata }) => {
-  const timestamp = Date.now();
-  const filenameBase = `minuta-${timestamp}`;
+// El id se crea al iniciar la grabación y lo comparten el video, los trozos y los metadatos.
+const RECORDING_ID_RE = /^minuta-\d+$/;
+const CHUNK_RE = /^audio-part-(\d+)\.webm$/;
+const chunksDirFor = (recordingId) => {
+  if (!RECORDING_ID_RE.test(recordingId)) throw new Error('Id de grabación inválido.');
+  return path.join(recordingsDir, `${recordingId}-audio`);
+};
+
+ipcMain.handle('save-audio-chunk', async (event, { recordingId, index, arrayBuffer }) => {
+  if (!Number.isInteger(index) || index < 1) throw new Error('Número de parte inválido.');
+  const dir = chunksDirFor(recordingId);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `audio-part-${index}.webm`), Buffer.from(arrayBuffer));
+  return true;
+});
+
+// Rutas de los trozos ordenadas por número (parte 2 antes que parte 10). [] si no hay: grabación antigua.
+ipcMain.handle('get-audio-chunk-files', async (event, recordingId) => {
+  const dir = chunksDirFor(recordingId);
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir)
+    .filter(f => CHUNK_RE.test(f))
+    .sort((a, b) => Number(CHUNK_RE.exec(a)[1]) - Number(CHUNK_RE.exec(b)[1]))
+    .map(f => path.join(dir, f));
+});
+
+ipcMain.handle('save-recording', async (event, { recordingId, arrayBuffer, metadata }) => {
+  const filenameBase = RECORDING_ID_RE.test(recordingId) ? recordingId : `minuta-${Date.now()}`;
   const videoPath = path.join(recordingsDir, `${filenameBase}.webm`);
   const metaPath = path.join(recordingsDir, `${filenameBase}.json`);
 

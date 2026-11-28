@@ -3,6 +3,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('electronAPI', {
   getSources: () => ipcRenderer.invoke('get-sources'),
   saveRecording: (data) => ipcRenderer.invoke('save-recording', data),
+  saveAudioChunk: (data) => ipcRenderer.invoke('save-audio-chunk', data),
+  getAudioChunkFiles: (recordingId) => ipcRenderer.invoke('get-audio-chunk-files', recordingId),
   getRecordings: () => ipcRenderer.invoke('get-recordings'),
   getRecordingFile: (videoPath) => ipcRenderer.invoke('get-recording-file', videoPath),
   startFloating: () => ipcRenderer.invoke('start-floating'),

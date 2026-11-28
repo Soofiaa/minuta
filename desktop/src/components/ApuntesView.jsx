@@ -5,6 +5,7 @@ import { formatDate, withTimeout, downloadText } from '../lib/utils';
 import PrintPreview from './PrintPreview';
 import LoadingOverlay from './LoadingOverlay';
 
+const MAX_AUDIO_BYTES = 25 * 1024 * 1024; // límite de Groq por archivo
 const field = 'w-full rounded-md border border-purple-200 p-2 focus:outline-none focus:ring-2 focus:ring-purple-500';
 const sectionTitle = 'font-semibold text-purple-900 mb-2 text-sm uppercase tracking-wider';
 const removeBtn = 'text-red-500 hover:text-red-700 px-2 py-1 text-lg font-bold';
@@ -38,29 +39,40 @@ export default function ApuntesView({ recording = null, onClear = null, onViewHi
         const startTime = Date.now();
         
         try {
-          const audioBuffer = await window.electronAPI.getRecordingFile(recording.videoPath);
-          console.log(`Archivo: ${audioBuffer.byteLength} bytes`);
-          const file = new File([audioBuffer], 'recording.webm', { type: 'video/webm' });
-          
-          const transcriptPromise = transcribeAudio(file);
-          const transcriptData = await Promise.race([
-            transcriptPromise,
-            new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout en transcripción')), 120000))
-          ]);
+          // Trozos de audio de la grabación, ya ordenados por número. Vacío = grabación antigua (o sin audio
+          // aparte, o con algún trozo que no se pudo guardar): se transcribe el video entero como antes.
+          const chunkPaths = recording.audioIncomplete ? [] : await window.electronAPI.getAudioChunkFiles(recording.id);
+          let fullTranscript;
+
+          if (chunkPaths.length > 0) {
+            const texts = [];
+            for (let i = 0; i < chunkPaths.length; i++) {
+              const n = i + 1;
+              setOverlayStep(`Transcribiendo parte ${n} de ${chunkPaths.length}`);
+              try {
+                const buffer = await window.electronAPI.getRecordingFile(chunkPaths[i]);
+                const file = new File([buffer], `audio-part-${n}.webm`, { type: 'audio/webm' });
+                const res = await withTimeout(transcribeAudio(file), 'transcripción');
+                texts.push((res.transcript || '').trim());
+              } catch (err) {
+                throw new Error(`Falló la parte ${n} de ${chunkPaths.length}: ${err.message}`);
+              }
+            }
+            fullTranscript = texts.filter(Boolean).join('\n');
+          } else {
+            const audioBuffer = await window.electronAPI.getRecordingFile(recording.videoPath);
+            const file = new File([audioBuffer], 'recording.webm', { type: 'video/webm' });
+            fullTranscript = (await withTimeout(transcribeAudio(file), 'transcripción')).transcript;
+          }
           console.log(`Transcripción tardó: ${Date.now() - startTime}ms`);
-          
-          setTranscript(transcriptData.transcript);
-          
+
+          setTranscript(fullTranscript);
+
           setOverlayStep('Generando apuntes...');
           const analyzeStartTime = Date.now();
-          const analyzePromise = analyzeTranscript(transcriptData.transcript, [], date);
-          
-          const result = await Promise.race([
-            analyzePromise,
-            new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout en análisis')), 120000))
-          ]);
+          const result = await withTimeout(analyzeTranscript(fullTranscript, [], date), 'análisis');
           console.log(`Análisis tardó: ${Date.now() - analyzeStartTime}ms`);
-          
+
           setNotes(result);
         } catch (err) {
           setError(err.message);
@@ -77,6 +89,9 @@ export default function ApuntesView({ recording = null, onClear = null, onViewHi
     const file = e.target.files[0];
     e.target.value = '';
     if (!file) return;
+    if (file.size > MAX_AUDIO_BYTES) {
+      return setError('Este archivo supera los 25 MB que acepta Groq. Súbelo en partes o pega la transcripción.');
+    }
     setBusy(true);
     setError(null);
     setOverlayStep('Transcribiendo audio...');
